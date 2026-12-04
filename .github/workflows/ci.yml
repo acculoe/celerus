@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8 * * 1'
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install bwrap
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Build Celerus
+        if: runner.os == 'Linux'
+        run: cargo build --release
+      - name: Self-check with Celerus
+        if: runner.os == 'Linux'
+        run: ./target/release/celerus run fmt clippy test
+      - name: Format check (Windows)
+        if: runner.os == 'Windows'
+        run: cargo fmt --all -- --check
+      - name: Clippy (Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --all-targets
+      - name: Release build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release
+
+  macos:
+    name: check (macos-latest)
+    # macOS runs weekly and on demand only.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    continue-on-error: true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Release build
+        run: cargo build --release

@@ -1,0 +1,68 @@
+# Celerus CI configuration (Apache-2.0, Acculoe Futureworks)
+
+[engine]
+max_jobs = 0
+min_free_mem_mb = 1024
+fail_fast = true
+sandbox = false
+predictive_ordering = true
+
+[tasks.check]
+cmd = "cargo check --all-targets"
+deps = []
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "src/**/*.rs",
+]
+cache = true
+offline = false
+retries = 0
+
+[tasks.check.env]
+
+[tasks.test]
+cmd = "cargo test --all-targets"
+deps = ["check"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "src/**/*.rs",
+    "tests/**/*.rs",
+]
+cache = true
+offline = false
+retries = 0
+
+[tasks.test.env]
+
+[tasks.fmt]
+cmd = "cargo fmt --all -- --check"
+deps = []
+inputs = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]
+cache = true
+offline = false
+retries = 0
+
+[tasks.fmt.env]
+
+[tasks.clippy]
+cmd = "cargo clippy --all-targets -- -D warnings"
+deps = []
+inputs = ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs"]
+cache = true
+offline = false
+retries = 0
+
+[tasks.clippy.env]
+
+[tasks.build]
+cmd = "cargo build --release"
+deps = ["test"]
+inputs = ["Cargo.toml", "Cargo.lock", "src/**/*.rs"]
+outputs = ["target/release/celerus"]
+cache = true
+offline = false
+retries = 0
+
+[tasks.build.env]
