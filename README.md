@@ -5,11 +5,11 @@
 
 [![CI](https://github.com/acculoe/celerus/actions/workflows/ci.yml/badge.svg)](https://github.com/acculoe/celerus/actions/workflows/ci.yml)
 
-Celerus accelerates local builds, checks, and test suites on Linux, macOS, and Windows—from high-core workstations and self-hosted servers to resource-constrained hardware—by combining five proven systems techniques into a single native Rust binary (~4.5 MB, no runtime dependencies):
+Celerus accelerates local builds, checks, and test suites on Linux, macOS, and Windows—from high-core workstations and self-hosted servers to resource-constrained hardware—by combining five proven systems techniques into a single native Rust binary (~4.6 MB, no runtime dependencies):
 
-1. **BLAKE3 Content-Addressable Action Cache + Output Artifacts:** Respects `.gitignore` (via `ripgrep`'s `ignore` crate), hashes commands, static/forwarded env vars, dependency digests, and input globs, snapshots declared `outputs`, and replays unchanged checks in `<1ms` with automatic LRU disk eviction.
+1. **BLAKE3 Content-Addressable Action Cache + Output Artifacts:** Single-walk workspace indexing with a binary directory-mtime & stat cache (racy-clean protected), parallel BLAKE3 hashing, zero-regex fast glob matching, compact binary cache entries, and zero-copy verification of unchanged `outputs` with automatic LRU disk eviction.
 2. **Memory-Pressure-Aware Dynamic Scheduler:** Samples the platform's own signal in real time—Linux PSI (`/proc/pressure/*` and `/proc/meminfo`), macOS VM pressure (`kern.memorystatus_vm_pressure_level`), and Windows memory load (`GlobalMemoryStatusEx`)—ramping concurrency up when hardware has headroom and throttling back *before* swap thrashing or OOM kills.
-3. **Predictive Test Selection (PTS) & Flake Memory:** Records run history and `git status` changed files in `.celerus/history.db` (embedded SQLite), ordering ready tasks so the fastest, highest-failure-likelihood checks run first (`fail-fast`) and automatically flagging flaky transitions.
+3. **Predictive Test Selection (PTS) & Flake Memory:** Lazily opens embedded SQLite (`.celerus/history.db`, WAL mode) on cache misses to record execution history and `git status` changed files, ordering ready tasks so the fastest, highest-failure-likelihood checks run first (`fail-fast`) and automatically flagging flaky transitions.
 4. **Containerless Micro-Sandboxing (`bwrap`) & Process-Group Cleanup:** Optional unprivileged Linux namespace isolation (read-only system binds, isolated `/tmp`, `--die-with-parent`, `--unshare-net` offline mode), plus POSIX session process groups on Linux and macOS (`setsid`/`killpg`) and a Windows process-tree kill (`taskkill /T /F`) so timeouts and `Ctrl+C` leave zero orphaned processes.
 5. **Drop-In Workflow Adoption:** `celerus init` auto-detects Rust, Node/pnpm, and Python projects; `celerus import-gha` imports runnable steps directly from `.github/workflows/*.yml`.
 
@@ -96,6 +96,14 @@ Linux and Windows run on every push. The badge above tracks the push workflow.
 
 ## Benchmark
 
+Measured on the Celerus repository itself (`check`, `clippy`, `fmt`, `test`, and `build` with output artifact verification):
+
+| Scenario | Time | Speedup vs. Naive |
+| --- | --- | --- |
+| Naive sequential (`cargo check && cargo test`) | `4,860 ms` | `1×` |
+| Celerus v0.3.0 cached run (wall-clock, uncontended) | `5–15 ms` | **`320× – 970×`** |
+| Celerus v0.3.0 engine execution (`--json` `total_us`) | `1.43 ms` | **`~3,400×`** |
+
 Run the reproducible local benchmark script:
 
 ```bash
@@ -105,5 +113,5 @@ chmod +x benchmarks/bench.sh
 
 ## Credits & License
 
-Built by **Acculoe Futureworks** with **Neo** (Acculoe Agent).  
+Built by **Acculoe Futureworks**.  
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

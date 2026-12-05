@@ -8,7 +8,7 @@ mod history;
 mod psi;
 mod sandbox;
 
-use crate::cache::ActionCache;
+use crate::cache::{ActionCache, WorkspaceIndex};
 use crate::config::{CelerusConfig, auto_detect_config, import_github_workflows};
 use crate::engine::{RunOptions, execute};
 use crate::history::HistoryStore;
@@ -138,15 +138,18 @@ fn fingerprint_tasks(
     selected: &[String],
     sandbox: bool,
 ) -> String {
+    let mut index = WorkspaceIndex::open(root);
     let mut h = blake3::Hasher::new();
     for name in selected {
         if let Some(task) = cfg.tasks.get(name)
-            && let Ok(dig) = ActionCache::compute_digest(root, name, task, &[], sandbox)
+            && let Ok(dig) =
+                ActionCache::compute_digest_indexed(&mut index, name, task, &[], sandbox)
         {
             h.update(name.as_bytes());
             h.update(dig.as_bytes());
         }
     }
+    index.flush();
     h.finalize().to_hex().to_string()
 }
 
@@ -199,7 +202,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let cancelled = install_signal_handler();
+            // Signal handler is installed lazily on first cache miss so 100%-cached runs
+            // avoid spawning a background signal-watcher thread.
+            let cancelled = Arc::new(AtomicBool::new(false));
             let opts = RunOptions {
                 tasks,
                 no_cache,
@@ -218,10 +223,17 @@ fn main() -> ExitCode {
                             serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
                         );
                     } else {
+                        let elapsed_str = if report.total_us < 10_000 {
+                            format!("{:.2}ms", report.total_us as f64 / 1000.0)
+                        } else if report.total_ms < 1000 {
+                            format!("{}ms", report.total_ms)
+                        } else {
+                            format!("{:.2}s", report.total_ms as f64 / 1000.0)
+                        };
                         println!(
-                            "\n{} done in {:.2}s | passed={} | cached={} | failed={} | skipped={} | psi_throttles={}",
+                            "\n{} done in {} | passed={} | cached={} | failed={} | skipped={} | psi_throttles={}",
                             "celerus".cyan().bold(),
-                            report.total_ms as f64 / 1000.0,
+                            elapsed_str,
                             report.results.len().saturating_sub(report.failed),
                             report.cache_hits,
                             report.failed,

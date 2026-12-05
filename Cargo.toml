@@ -1,6 +1,6 @@
 [package]
 name = "celerus"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "Fast, PSI-aware local CI engine that accelerates verification on any hardware"
 license = "Apache-2.0"
@@ -31,6 +31,7 @@ tempfile = "3.13"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true

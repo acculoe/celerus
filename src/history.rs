@@ -37,24 +37,37 @@ impl HistoryStore {
         let db_path = dir.join("history.db");
         let conn = Connection::open(&db_path)
             .map_err(|e| format!("failed to open {}: {e}", db_path.display()))?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task TEXT NOT NULL,
-                digest TEXT NOT NULL,
-                exit_code INTEGER NOT NULL,
-                duration_ms INTEGER NOT NULL,
-                cached INTEGER NOT NULL,
-                changed_files TEXT NOT NULL,
-                ts INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_runs_task_ts ON runs(task, ts DESC);
-            CREATE INDEX IF NOT EXISTS idx_runs_digest ON runs(task, digest);",
-        )
-        .map_err(|e| format!("failed to initialize history schema: {e}"))?;
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;",
+        );
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if version < 1 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    exit_code INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    cached INTEGER NOT NULL,
+                    changed_files TEXT NOT NULL,
+                    ts INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_runs_task_ts ON runs(task, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_runs_digest ON runs(task, digest);
+                PRAGMA user_version = 1;",
+            )
+            .map_err(|e| format!("failed to initialize history schema: {e}"))?;
+        }
         Ok(Self { conn })
     }
 
+    #[allow(dead_code)]
     pub fn record(&self, rec: &RunRecord, changed_files: &[String]) -> Result<(), String> {
         let files_json = serde_json::to_string(changed_files).unwrap_or_else(|_| "[]".into());
         self.conn
@@ -72,6 +85,49 @@ impl HistoryStore {
                 ],
             )
             .map_err(|e| format!("failed to record run: {e}"))?;
+        Ok(())
+    }
+
+    /// Persist all task run records for an execution in a single SQLite transaction.
+    pub fn record_batch(
+        &mut self,
+        records: &[RunRecord],
+        changed_files: &[String],
+    ) -> Result<(), String> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let files_json = serde_json::to_string(changed_files).unwrap_or_else(|_| "[]".into());
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("failed to begin history transaction: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO runs (task, digest, exit_code, duration_ms, cached, changed_files, ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| format!("failed to prepare history insert: {e}"))?;
+            for rec in records {
+                stmt.execute(params![
+                    rec.task,
+                    rec.digest,
+                    rec.exit_code,
+                    rec.duration_ms as i64,
+                    if rec.cached { 1 } else { 0 },
+                    if rec.cached {
+                        "[]"
+                    } else {
+                        files_json.as_str()
+                    },
+                    rec.timestamp as i64,
+                ])
+                .map_err(|e| format!("failed to record run: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit history transaction: {e}"))?;
         Ok(())
     }
 
