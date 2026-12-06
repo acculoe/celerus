@@ -113,5 +113,5 @@ chmod +x benchmarks/bench.sh
 
 ## Credits & License
 
-Built by **Acculoe Futureworks**.  
+Built by **[Acculoe FutureWorks](https://acculoe.com)**.  
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
