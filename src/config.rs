@@ -34,6 +34,13 @@ pub struct EngineConfig {
     /// Enable Predictive Test Selection ordering using local SQLite history.
     #[serde(default = "default_true")]
     pub predictive_ordering: bool,
+    /// Stream task stdout/stderr live while tasks execute (prefixed by task name).
+    #[serde(default)]
+    pub stream: bool,
+    /// Optional default tasks executed when `celerus run` is invoked with no task arguments.
+    /// Empty means run all tasks defined in `celerus.toml`.
+    #[serde(default)]
+    pub default_tasks: Vec<String>,
 }
 
 fn default_min_free_mem_mb() -> u64 {
@@ -57,13 +64,16 @@ impl Default for EngineConfig {
             fail_fast: true,
             sandbox: false,
             predictive_ordering: true,
+            stream: false,
+            default_tasks: vec![],
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskConfig {
-    /// Shell command to execute.
+    /// Shell command to execute. May be omitted when `deps` is non-empty to define a composite group task.
+    #[serde(default)]
     pub cmd: String,
     /// Upstream task names that must succeed before this task runs.
     #[serde(default)]
@@ -98,6 +108,9 @@ pub struct TaskConfig {
     /// Optional per-task timeout in seconds; terminates the task's process group when exceeded.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Override global live-streaming output setting for this task.
+    #[serde(default)]
+    pub stream: Option<bool>,
 }
 
 impl TaskConfig {
@@ -115,7 +128,13 @@ impl TaskConfig {
             offline: false,
             retries: 0,
             timeout_secs: None,
+            stream: None,
         }
+    }
+
+    /// True when this task is a pure composite/group target with dependencies and no shell command.
+    pub fn is_group(&self) -> bool {
+        self.cmd.trim().is_empty()
     }
 }
 
@@ -138,9 +157,18 @@ impl CelerusConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        for def in &self.engine.default_tasks {
+            if !self.tasks.contains_key(def) {
+                return Err(format!(
+                    "engine.default_tasks references unknown task '{def}'"
+                ));
+            }
+        }
         for (name, task) in &self.tasks {
-            if task.cmd.trim().is_empty() {
-                return Err(format!("task '{name}' has an empty command"));
+            if task.cmd.trim().is_empty() && task.deps.is_empty() {
+                return Err(format!(
+                    "task '{name}' has an empty command and no dependencies"
+                ));
             }
             if task.timeout_secs == Some(0) {
                 return Err(format!("task '{name}' has timeout_secs = 0 (must be >= 1)"));
@@ -191,12 +219,18 @@ impl CelerusConfig {
     }
 
     /// Collect the requested tasks plus all of their transitive dependencies.
+    /// When `requested` is empty, uses `engine.default_tasks` if configured, otherwise all tasks.
     pub fn select_tasks(&self, requested: &[String]) -> Result<Vec<String>, String> {
-        if requested.is_empty() {
-            return Ok(self.tasks.keys().cloned().collect());
-        }
+        let roots: &[String] = if requested.is_empty() {
+            if self.engine.default_tasks.is_empty() {
+                return Ok(self.tasks.keys().cloned().collect());
+            }
+            &self.engine.default_tasks
+        } else {
+            requested
+        };
         let mut selected = HashSet::new();
-        let mut stack: Vec<String> = requested.to_vec();
+        let mut stack: Vec<String> = roots.to_vec();
         while let Some(name) = stack.pop() {
             let task = self
                 .tasks
@@ -418,5 +452,45 @@ mod tests {
             cfg.select_tasks(&["test".into()]).unwrap(),
             vec!["build", "lint", "test"]
         );
+    }
+
+    #[test]
+    fn supports_default_tasks_and_composite_group_tasks() {
+        let mut tasks = BTreeMap::new();
+        tasks.insert("lint".into(), TaskConfig::simple("echo lint", vec![]));
+        tasks.insert("test".into(), TaskConfig::simple("echo test", vec![]));
+        tasks.insert("nightly".into(), TaskConfig::simple("echo nightly", vec![]));
+        let mut gate = TaskConfig::simple("", vec![]);
+        gate.deps = vec!["lint".into(), "test".into()];
+        assert!(gate.is_group());
+        tasks.insert("gate".into(), gate);
+
+        let cfg = CelerusConfig {
+            engine: EngineConfig {
+                default_tasks: vec!["gate".into()],
+                ..EngineConfig::default()
+            },
+            tasks,
+        };
+        assert!(cfg.validate().is_ok());
+        // Omitting task arguments runs only default_tasks + transitive deps (excluding `nightly`).
+        assert_eq!(cfg.select_tasks(&[]).unwrap(), vec!["gate", "lint", "test"]);
+
+        // Empty command with no dependencies must still be rejected.
+        let bad = CelerusConfig {
+            engine: EngineConfig::default(),
+            tasks: BTreeMap::from([("empty".into(), TaskConfig::simple("   ", vec![]))]),
+        };
+        assert!(bad.validate().is_err());
+
+        // Unknown default task must be rejected.
+        let bad_default = CelerusConfig {
+            engine: EngineConfig {
+                default_tasks: vec!["missing".into()],
+                ..EngineConfig::default()
+            },
+            tasks: BTreeMap::from([("lint".into(), TaskConfig::simple("echo lint", vec![]))]),
+        };
+        assert!(bad_default.validate().is_err());
     }
 }

@@ -11,12 +11,11 @@ use crate::sandbox::{
 use colored::Colorize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,9 +28,25 @@ pub struct RunOptions {
     pub max_jobs: Option<usize>,
     pub fail_fast: Option<bool>,
     pub sandbox: Option<bool>,
+    pub stream: Option<bool>,
     pub verbose: bool,
     pub json: bool,
     pub cancelled: Arc<AtomicBool>,
+}
+
+struct WorkerOutcome {
+    result: TaskResult,
+    cancelled_by_fail_fast: bool,
+    streamed: bool,
+}
+
+struct SpawnContext {
+    root: PathBuf,
+    use_sandbox: bool,
+    stream_live: bool,
+    user_cancelled: Arc<AtomicBool>,
+    worker_cancel: Arc<AtomicBool>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +104,9 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
     let configured_max = opts.max_jobs.unwrap_or(cfg.engine.max_jobs);
     let fail_fast = opts.fail_fast.unwrap_or(cfg.engine.fail_fast);
     let global_sandbox = opts.sandbox.unwrap_or(cfg.engine.sandbox);
+    let global_stream = opts.stream.unwrap_or(cfg.engine.stream);
+    let io_lock = Arc::new(Mutex::new(()));
+    let worker_cancel = Arc::new(AtomicBool::new(false));
 
     // Only probe `bwrap --version` when at least one task actually requests sandboxing.
     let sandbox_requested = global_sandbox
@@ -136,9 +154,9 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
     let mut wrote_cache = false;
     let mut aborted = false;
 
-    let (tx, rx) = mpsc::channel::<TaskResult>();
+    let (tx, rx) = mpsc::channel::<WorkerOutcome>();
 
-    let handle_finished = |mut res: TaskResult,
+    let handle_finished = |outcome: WorkerOutcome,
                            history: &Option<HistoryStore>,
                            cache: &ActionCache,
                            index: &mut WorkspaceIndex,
@@ -148,6 +166,12 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
                            failed: &mut usize,
                            wrote_cache: &mut bool,
                            aborted: &mut bool| {
+        if outcome.cancelled_by_fail_fast {
+            // Cancelled in-flight sibling after another task tripped fail_fast:
+            // leave it out of `results` and `history` so it counts cleanly as skipped.
+            return;
+        }
+        let mut res = outcome.result;
         if !res.cached {
             if let Some(hist) = history.as_ref() {
                 res.flaked =
@@ -186,15 +210,18 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
                 }
             }
             if !opts.json {
-                print_task_line(&res, opts.verbose);
+                let _guard = io_lock.lock();
+                print_task_line(&res, opts.verbose && !outcome.streamed);
             }
         } else {
             *failed += 1;
             if !opts.json {
-                print_task_line(&res, true);
+                let _guard = io_lock.lock();
+                print_task_line(&res, !outcome.streamed);
             }
             if fail_fast {
                 *aborted = true;
+                worker_cancel.store(true, Ordering::Relaxed);
             }
         }
 
@@ -203,10 +230,10 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
     };
 
     while !pending.is_empty() || !running.is_empty() {
-        while let Ok(res) = rx.try_recv() {
-            running.remove(&res.name);
+        while let Ok(outcome) = rx.try_recv() {
+            running.remove(&outcome.result.name);
             handle_finished(
-                res,
+                outcome,
                 &history,
                 &cache,
                 &mut index,
@@ -221,16 +248,17 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
 
         if opts.cancelled.load(Ordering::Relaxed) {
             aborted = true;
+            worker_cancel.store(true, Ordering::Relaxed);
         }
 
         if aborted {
             if running.is_empty() {
                 break;
             }
-            if let Ok(res) = rx.recv_timeout(Duration::from_millis(50)) {
-                running.remove(&res.name);
+            if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(50)) {
+                running.remove(&outcome.result.name);
                 handle_finished(
-                    res,
+                    outcome,
                     &history,
                     &cache,
                     &mut index,
@@ -301,6 +329,35 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
                     d
                 };
 
+                if task.is_group() {
+                    pending.remove(&name);
+                    ready_digests.remove(&name);
+                    let res = TaskResult {
+                        name: name.clone(),
+                        digest,
+                        exit_code: 0,
+                        duration_ms: 0,
+                        cached: false,
+                        flaked: false,
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    };
+                    if !opts.json {
+                        let _guard = io_lock.lock();
+                        println!(
+                            "  [{}] {:<24} {}",
+                            "GROUP ".green().bold(),
+                            name.bold(),
+                            "<1ms".dimmed()
+                        );
+                    }
+                    completed.insert(name, res.clone());
+                    results.push(res);
+                    resolved_cache_hit = true;
+                    continue;
+                }
+
                 if !opts.no_cache
                     && task.cache
                     && let Some(hit) = cache.get(&digest)
@@ -323,6 +380,7 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
                         stderr: hit.stderr,
                     };
                     if !opts.json {
+                        let _guard = io_lock.lock();
                         print_task_line(&res, opts.verbose);
                     }
                     completed.insert(name, res.clone());
@@ -395,26 +453,37 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
                 pending.remove(&name);
                 ready_digests.remove(&name);
                 let task = cfg.tasks[&name].clone();
+                let stream_live = !opts.json && task.stream.unwrap_or(global_stream);
 
                 running.insert(name.clone());
                 spawned_any = true;
                 let tx_clone = tx.clone();
-                let root_buf: PathBuf = root.to_path_buf();
-                let cancelled = Arc::clone(&opts.cancelled);
+                let spawn_ctx = SpawnContext {
+                    root: root.to_path_buf(),
+                    use_sandbox,
+                    stream_live,
+                    user_cancelled: Arc::clone(&opts.cancelled),
+                    worker_cancel: Arc::clone(&worker_cancel),
+                    io_lock: Arc::clone(&io_lock),
+                };
+                if stream_live {
+                    let _guard = io_lock.lock();
+                    println!("  [{}] {}", "RUN   ".blue().bold(), name.bold());
+                    let _ = std::io::stdout().flush();
+                }
                 thread::spawn(move || {
-                    let res =
-                        run_task_process(&root_buf, &name, &task, &digest, use_sandbox, &cancelled);
-                    let _ = tx_clone.send(res);
+                    let outcome = run_task_process(&spawn_ctx, &name, &task, &digest);
+                    let _ = tx_clone.send(outcome);
                 });
             }
         }
 
         if !spawned_any && !running.is_empty() {
             // Event-driven wakeup: returns immediately when any running task finishes.
-            if let Ok(res) = rx.recv_timeout(Duration::from_millis(50)) {
-                running.remove(&res.name);
+            if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(50)) {
+                running.remove(&outcome.result.name);
                 handle_finished(
-                    res,
+                    outcome,
                     &history,
                     &cache,
                     &mut index,
@@ -456,39 +525,82 @@ pub fn execute(root: &Path, cfg: &CelerusConfig, opts: &RunOptions) -> Result<Ru
     })
 }
 
+fn drain_pipe<R: Read + Send + 'static>(
+    pipe: R,
+    task_name: String,
+    is_stderr: bool,
+    stream_live: bool,
+    io_lock: Arc<Mutex<()>>,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        if !stream_live {
+            let mut pipe = pipe;
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            return String::from_utf8_lossy(&buf).to_string();
+        }
+        let mut reader = BufReader::new(pipe);
+        let mut full = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    full.extend_from_slice(&line);
+                    let text = String::from_utf8_lossy(&line);
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    let _guard = io_lock.lock();
+                    if is_stderr {
+                        let _ = writeln!(std::io::stderr(), "    [{task_name}] ! {trimmed}");
+                        let _ = std::io::stderr().flush();
+                    } else {
+                        let _ = writeln!(std::io::stdout(), "    [{task_name}] | {trimmed}");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&full).to_string()
+    })
+}
+
 fn run_task_process(
-    root: &Path,
+    ctx: &SpawnContext,
     name: &str,
     task: &TaskConfig,
     digest: &str,
-    use_sandbox: bool,
-    cancelled: &AtomicBool,
-) -> TaskResult {
+) -> WorkerOutcome {
     let work_dir = match &task.cwd {
-        Some(rel) => root.join(rel),
-        None => root.to_path_buf(),
+        Some(rel) => ctx.root.join(rel),
+        None => ctx.root.clone(),
     };
     let attempts = task.retries + 1;
     let mut last_result = None;
     let t0 = Instant::now();
 
     for attempt in 0..attempts {
-        if cancelled.load(Ordering::Relaxed) {
-            return TaskResult {
-                name: name.to_string(),
-                digest: digest.to_string(),
-                exit_code: 130,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                cached: false,
-                flaked: false,
-                timed_out: false,
-                stdout: String::new(),
-                stderr: "interrupted by signal\n".to_string(),
+        if ctx.worker_cancel.load(Ordering::Relaxed) || ctx.user_cancelled.load(Ordering::Relaxed) {
+            let by_fail_fast = !ctx.user_cancelled.load(Ordering::Relaxed);
+            return WorkerOutcome {
+                result: TaskResult {
+                    name: name.to_string(),
+                    digest: digest.to_string(),
+                    exit_code: 130,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    cached: false,
+                    flaked: false,
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: "interrupted by signal\n".to_string(),
+                },
+                cancelled_by_fail_fast: by_fail_fast,
+                streamed: ctx.stream_live,
             };
         }
 
-        let mut cmd = if use_sandbox {
-            build_sandboxed_command(root, &work_dir, &task.cmd, task.offline)
+        let mut cmd = if ctx.use_sandbox {
+            build_sandboxed_command(&ctx.root, &work_dir, &task.cmd, task.offline)
         } else {
             build_direct_command(&work_dir, &task.cmd)
         };
@@ -506,46 +618,58 @@ fn run_task_process(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                return TaskResult {
-                    name: name.to_string(),
-                    digest: digest.to_string(),
-                    exit_code: 127,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                    cached: false,
-                    flaked: false,
-                    timed_out: false,
-                    stdout: String::new(),
-                    stderr: format!("failed to spawn command: {err}\n"),
+                return WorkerOutcome {
+                    result: TaskResult {
+                        name: name.to_string(),
+                        digest: digest.to_string(),
+                        exit_code: 127,
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                        cached: false,
+                        flaked: false,
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: format!("failed to spawn command: {err}\n"),
+                    },
+                    cancelled_by_fail_fast: false,
+                    streamed: ctx.stream_live,
                 };
             }
         };
 
         // Drain stdout/stderr concurrently so large outputs never block the pipe.
-        let stdout_handle = child.stdout.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).to_string()
-            })
+        let stdout_handle = child.stdout.take().map(|pipe| {
+            drain_pipe(
+                pipe,
+                name.to_string(),
+                false,
+                ctx.stream_live,
+                Arc::clone(&ctx.io_lock),
+            )
         });
-        let stderr_handle = child.stderr.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).to_string()
-            })
+        let stderr_handle = child.stderr.take().map(|pipe| {
+            drain_pipe(
+                pipe,
+                name.to_string(),
+                true,
+                ctx.stream_live,
+                Arc::clone(&ctx.io_lock),
+            )
         });
 
         let timeout = task.timeout_secs.map(Duration::from_secs);
         let mut timed_out = false;
         let mut interrupted = false;
+        let mut cancelled_by_fail_fast = false;
         let mut poll_ms = 1u64;
         let exit_code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(1),
                 Ok(None) => {
-                    if cancelled.load(Ordering::Relaxed) {
+                    if ctx.worker_cancel.load(Ordering::Relaxed)
+                        || ctx.user_cancelled.load(Ordering::Relaxed)
+                    {
                         interrupted = true;
+                        cancelled_by_fail_fast = !ctx.user_cancelled.load(Ordering::Relaxed);
                         terminate_process_group(child.id());
                         let _ = child.kill();
                         let _ = child.wait();
@@ -592,12 +716,20 @@ fn run_task_process(
             stderr,
         };
         if exit_code == 0 || interrupted {
-            return res;
+            return WorkerOutcome {
+                result: res,
+                cancelled_by_fail_fast,
+                streamed: ctx.stream_live,
+            };
         }
         last_result = Some(res);
     }
 
-    last_result.expect("at least one attempt executed")
+    WorkerOutcome {
+        result: last_result.expect("at least one attempt executed"),
+        cancelled_by_fail_fast: false,
+        streamed: ctx.stream_live,
+    }
 }
 
 fn print_task_line(res: &TaskResult, show_output: bool) {
@@ -669,6 +801,7 @@ mod tests {
             max_jobs: Some(2),
             fail_fast: Some(true),
             sandbox: Some(false),
+            stream: None,
             verbose: false,
             json: true,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -682,5 +815,56 @@ mod tests {
         let second = execute(tmp.path(), &cfg, &opts).unwrap();
         assert_eq!(second.failed, 0);
         assert_eq!(second.cache_hits, 2);
+    }
+
+    #[test]
+    fn fail_fast_cancels_running_sibling_and_group_tasks_complete_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (fail_cmd, slow_cmd) = if cfg!(windows) {
+            ("exit /b 1", "ping -n 15 127.0.0.1 > nul")
+        } else {
+            ("exit 1", "sleep 15")
+        };
+        let mut tasks = BTreeMap::new();
+        let mut fast_fail = TaskConfig::simple(fail_cmd, vec![]);
+        fast_fail.cache = false;
+        fast_fail.sandbox = Some(false);
+        let mut slow_sib = TaskConfig::simple(slow_cmd, vec![]);
+        slow_sib.cache = false;
+        slow_sib.sandbox = Some(false);
+        tasks.insert("a-fail".into(), fast_fail);
+        tasks.insert("b-slow".into(), slow_sib);
+
+        let cfg = CelerusConfig {
+            engine: EngineConfig {
+                max_jobs: 2,
+                fail_fast: true,
+                predictive_ordering: false,
+                ..EngineConfig::default()
+            },
+            tasks,
+        };
+        let opts = RunOptions {
+            tasks: vec![],
+            no_cache: true,
+            max_jobs: Some(2),
+            fail_fast: Some(true),
+            sandbox: Some(false),
+            stream: Some(false),
+            verbose: false,
+            json: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        let t0 = Instant::now();
+        let report = execute(tmp.path(), &cfg, &opts).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "fail_fast should cancel running sibling quickly, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(report.failed, 1);
+        assert!(!report.interrupted);
+        assert_eq!(report.skipped, 1);
     }
 }

@@ -8,11 +8,33 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STAT_CACHE_MAGIC: &[u8; 6] = b"CLSC02";
 const ACTION_CACHE_MAGIC: &[u8; 6] = b"CLAC01";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Write bytes atomically via sibling temp file + rename so concurrent runs or
+/// abrupt signals (SIGTERM/SIGKILL) never leave truncated cache entries on disk.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedArtifact {
@@ -205,7 +227,7 @@ impl StatCache {
             write_str(&mut buf, f);
         }
 
-        if fs::write(&self.path, buf).is_ok() {
+        if atomic_write(&self.path, &buf).is_ok() {
             self.saved_at_sec = now_sec;
             self.dirty = false;
         }
@@ -317,6 +339,24 @@ impl FastMatcher {
             }
         }
         Ok(Self::Fast(rules))
+    }
+
+    /// Return sorted, deduplicated literal paths when every input pattern is an exact path
+    /// (zero glob wildcards), enabling O(k) hashing without walking the full repository tree.
+    fn exact_paths(&self) -> Option<Vec<String>> {
+        let Self::Fast(rules) = self else {
+            return None;
+        };
+        let mut paths = Vec::with_capacity(rules.len());
+        for rule in rules {
+            match rule {
+                SimpleRule::Exact(p) => paths.push(p.replace('\\', "/")),
+                _ => return None,
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Some(paths)
     }
 
     #[inline]
@@ -668,25 +708,29 @@ impl ActionCache {
 
         if !task.inputs.is_empty() {
             let matcher = FastMatcher::compile(&task.inputs, task_name)?;
-            index.ensure_walked();
-            let matched: Vec<String> = index
-                .files
-                .as_ref()
-                .map(|files| {
-                    files
-                        .iter()
-                        .filter(|norm| matcher.is_match(norm.as_str()))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+            let matched: Vec<String> = if let Some(exact) = matcher.exact_paths() {
+                exact
+            } else {
+                index.ensure_walked();
+                index
+                    .files
+                    .as_ref()
+                    .map(|files| {
+                        files
+                            .iter()
+                            .filter(|norm| matcher.is_match(norm.as_str()))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
 
             let hashes = index.resolve_hashes(&matched);
             for (norm, hash_opt) in matched.into_iter().zip(hashes) {
-                hasher.update(b"\0file:");
-                hasher.update(norm.as_bytes());
-                hasher.update(b"\0");
                 if let Some(file_hash) = hash_opt {
+                    hasher.update(b"\0file:");
+                    hasher.update(norm.as_bytes());
+                    hasher.update(b"\0");
                     hasher.update(&file_hash);
                 }
             }
@@ -729,7 +773,7 @@ impl ActionCache {
             let blob = hash_obj.to_hex().to_string();
             let blob_path = self.blobs_dir.join(&blob);
             if !blob_path.exists() {
-                fs::write(&blob_path, &bytes).map_err(|e| {
+                atomic_write(&blob_path, &bytes).map_err(|e| {
                     format!("failed to store output blob {}: {e}", blob_path.display())
                 })?;
             }
@@ -825,7 +869,7 @@ impl ActionCache {
 
     pub fn put(&self, outcome: &CachedOutcome) -> Result<(), String> {
         let bytes = encode_outcome_bin(outcome);
-        fs::write(self.bin_entry_path(&outcome.digest), bytes)
+        atomic_write(&self.bin_entry_path(&outcome.digest), &bytes)
             .map_err(|e| format!("failed to write cache entry: {e}"))
     }
 
@@ -1288,5 +1332,26 @@ mod tests {
         assert_eq!(loaded.stdout, outcome.stdout);
         assert_eq!(loaded.artifacts.len(), 1);
         assert!(loaded.artifacts[0].executable);
+    }
+
+    #[test]
+    fn exact_inputs_hash_without_walking_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("manifest.json"), r#"{"v":1}"#).unwrap();
+        fs::create_dir_all(tmp.path().join("nested")).unwrap();
+        fs::write(tmp.path().join("nested/other.txt"), "untouched").unwrap();
+
+        let task = TaskConfig::simple("echo ok", vec!["manifest.json".into()]);
+        let mut index = WorkspaceIndex::open(tmp.path());
+        let d1 = ActionCache::compute_digest_indexed(&mut index, "t", &task, &[], false).unwrap();
+        // Exact-path fast path must NOT walk the repository tree.
+        assert!(index.files.is_none());
+
+        fs::write(tmp.path().join("manifest.json"), r#"{"v":2}"#).unwrap();
+        let mut fresh_index = WorkspaceIndex::open(tmp.path());
+        let d2 =
+            ActionCache::compute_digest_indexed(&mut fresh_index, "t", &task, &[], false).unwrap();
+        assert!(fresh_index.files.is_none());
+        assert_ne!(d1, d2);
     }
 }

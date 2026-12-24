@@ -7,11 +7,11 @@
 
 Celerus accelerates local builds, checks, and test suites on Linux, macOS, and Windows—from high-core workstations and self-hosted servers to resource-constrained hardware—by combining five proven systems techniques into a single native Rust binary (~4.6 MB, no runtime dependencies):
 
-1. **BLAKE3 Content-Addressable Action Cache + Output Artifacts:** Single-walk workspace indexing with a binary directory-mtime & stat cache (racy-clean protected), parallel BLAKE3 hashing, zero-regex fast glob matching, compact binary cache entries, and zero-copy verification of unchanged `outputs` with automatic LRU disk eviction.
+1. **BLAKE3 Content-Addressable Action Cache + Output Artifacts:** Single-walk workspace indexing with a binary directory-mtime & stat cache (racy-clean protected), O(k) fast hashing for literal input paths, parallel BLAKE3 hashing, zero-regex fast glob matching, atomic crash-safe binary cache entries, and zero-copy verification of unchanged `outputs` with automatic LRU disk eviction.
 2. **Memory-Pressure-Aware Dynamic Scheduler:** Samples the platform's own signal in real time—Linux PSI (`/proc/pressure/*` and `/proc/meminfo`), macOS VM pressure (`kern.memorystatus_vm_pressure_level`), and Windows memory load (`GlobalMemoryStatusEx`)—ramping concurrency up when hardware has headroom and throttling back *before* swap thrashing or OOM kills.
-3. **Predictive Test Selection (PTS) & Flake Memory:** Lazily opens embedded SQLite (`.celerus/history.db`, WAL mode) on cache misses to record execution history and `git status` changed files, ordering ready tasks so the fastest, highest-failure-likelihood checks run first (`fail-fast`) and automatically flagging flaky transitions.
-4. **Containerless Micro-Sandboxing (`bwrap`) & Process-Group Cleanup:** Optional unprivileged Linux namespace isolation (read-only system binds, isolated `/tmp`, `--die-with-parent`, `--unshare-net` offline mode), plus POSIX session process groups on Linux and macOS (`setsid`/`killpg`) and a Windows process-tree kill (`taskkill /T /F`) so timeouts and `Ctrl+C` leave zero orphaned processes.
-5. **Drop-In Workflow Adoption:** `celerus init` auto-detects Rust, Node/pnpm, and Python projects; `celerus import-gha` imports runnable steps directly from `.github/workflows/*.yml`.
+3. **Predictive Test Selection (PTS) & Flake Memory:** Lazily opens embedded SQLite (`.celerus/history.db`, WAL mode) on cache misses to record execution history and `git status` changed files, ordering ready tasks so the fastest, highest-failure-likelihood checks run first (`fail-fast`, immediately cancelling running siblings on failure) and automatically flagging flaky transitions.
+4. **Containerless Micro-Sandboxing (`bwrap`) & Process-Group Cleanup:** Optional unprivileged Linux namespace isolation (read-only system binds, isolated `/tmp`, `--die-with-parent`, `--unshare-net` offline mode), plus POSIX session process groups on Linux and macOS (`setsid`/`killpg`) and Windows process-tree kills (`taskkill /T /F`) so timeouts, `fail_fast`, `SIGINT`, and `SIGTERM` leave zero orphaned processes.
+5. **Drop-In Workflow Adoption & Live Streaming:** `celerus init` auto-detects Rust, Node/pnpm, and Python projects; `celerus import-gha` imports runnable steps from `.github/workflows/*.yml`; `--stream` (or `stream = true`) streams line-prefixed logs live while still capturing output for BLAKE3 cache replay; `default_tasks` and composite dependency-only group targets model multi-stage pipelines cleanly.
 
 ```mermaid
 flowchart TD
@@ -46,6 +46,9 @@ celerus doctor
 # Run all checks (BLAKE3 cached + PSI-scheduled + PTS-ordered)
 celerus run
 
+# Stream line-prefixed stdout/stderr live while still populating the cache
+celerus run --stream
+
 # Run inside unprivileged bwrap micro-sandboxes (Linux; no Docker required)
 celerus run --sandbox
 
@@ -70,6 +73,8 @@ max_cache_mb = 512        # automatic LRU eviction cap for .celerus/cache
 fail_fast = true
 sandbox = false
 predictive_ordering = true
+stream = false            # set true (or pass --stream) for live prefixed output
+default_tasks = ["ci"]    # optional default targets when `celerus run` has no args
 
 [tasks.build]
 cmd = "pnpm run build"
@@ -84,6 +89,9 @@ deps = ["build"]
 inputs = ["package.json", "src/**/*", "tests/**/*"]
 offline = true
 retries = 1
+
+[tasks.ci]
+deps = ["build", "test"]  # composite group target (no shell command spawned)
 ```
 
 ## CI

@@ -208,3 +208,58 @@ jobs:
     assert_eq!(jr["failed"], 0);
     assert_eq!(jr["results"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn cli_supports_default_tasks_group_targets_and_live_streaming() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("input.txt"), "hello-stream").unwrap();
+    fs::write(
+        tmp.path().join("celerus.toml"),
+        r#"
+[engine]
+default_tasks = ["gate"]
+
+[tasks.step-a]
+cmd = "echo stream-line-a"
+inputs = ["input.txt"]
+
+[tasks.step-b]
+cmd = "echo stream-line-b"
+deps = ["step-a"]
+inputs = ["input.txt"]
+
+[tasks.gate]
+deps = ["step-b"]
+
+[tasks.extra]
+cmd = "echo should-not-run-by-default"
+"#,
+    )
+    .unwrap();
+
+    // Streaming run with no explicit task args runs only `default_tasks` (`gate` -> `step-b` -> `step-a`).
+    let first = Command::new(celerus_bin())
+        .args(["-C", tmp.path().to_str().unwrap(), "run", "--stream"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{:?}", first);
+    let out1 = String::from_utf8_lossy(&first.stdout);
+    assert!(out1.contains("[step-a] | stream-line-a"), "stdout:\n{out1}");
+    assert!(out1.contains("[step-b] | stream-line-b"), "stdout:\n{out1}");
+    assert!(out1.contains("[GROUP ]"), "stdout:\n{out1}");
+    assert!(
+        !out1.contains("should-not-run-by-default"),
+        "non-default task should not run:\n{out1}"
+    );
+
+    // Second run hits BLAKE3 cache for step-a & step-b and completes composite `gate` inline.
+    let second = Command::new(celerus_bin())
+        .args(["-C", tmp.path().to_str().unwrap(), "run", "--json"])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{:?}", second);
+    let j2: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(j2["failed"], 0);
+    assert_eq!(j2["cache_hits"], 2);
+    assert_eq!(j2["results"].as_array().unwrap().len(), 3);
+}

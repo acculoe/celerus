@@ -63,6 +63,9 @@ enum Commands {
         /// Run tasks inside unprivileged bwrap micro-sandboxes
         #[arg(long)]
         sandbox: bool,
+        /// Stream task stdout/stderr live while tasks execute
+        #[arg(long)]
+        stream: bool,
         /// Show stdout/stderr for passing tasks too
         #[arg(short = 'v', long)]
         verbose: bool,
@@ -191,6 +194,7 @@ fn main() -> ExitCode {
             jobs,
             no_fail_fast,
             sandbox,
+            stream,
             verbose,
             json,
         } => {
@@ -211,6 +215,7 @@ fn main() -> ExitCode {
                 max_jobs: jobs,
                 fail_fast: if no_fail_fast { Some(false) } else { None },
                 sandbox: if sandbox { Some(true) } else { None },
+                stream: if stream { Some(true) } else { None },
                 verbose,
                 json,
                 cancelled,
@@ -293,6 +298,7 @@ fn main() -> ExitCode {
                         max_jobs: None,
                         fail_fast: None,
                         sandbox: if sandbox { Some(true) } else { None },
+                        stream: None,
                         verbose: false,
                         json: false,
                         cancelled: run_cancel,
